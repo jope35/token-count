@@ -18,6 +18,7 @@ RETRY_WAIT_SECONDS = 1
 RETRY_ATTEMPTS = 5
 CALL_DELAY_SECONDS = 0.1
 _BASELINE_CACHE = {}
+_TOKENIZER_CACHE = {}
 
 
 class MissingKeyError(Exception):
@@ -136,9 +137,11 @@ def count_tokens(
     if strategy == "hf_local":
         if tokenizer_file is None:
             raise ValueError("hf_local requires tokenizer_file")
-        from tokenizers import Tokenizer
+        if tokenizer_file not in _TOKENIZER_CACHE:
+            from tokenizers import Tokenizer
 
-        tok = Tokenizer.from_file(tokenizer_file)
+            _TOKENIZER_CACHE[tokenizer_file] = Tokenizer.from_file(tokenizer_file)
+        tok = _TOKENIZER_CACHE[tokenizer_file]
         # add_special_tokens=False: no post-processor wrapper, no baseline
         return len(tok.encode(text, add_special_tokens=False).ids)
 

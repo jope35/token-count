@@ -49,12 +49,14 @@ class CounterTestCase(unittest.TestCase):
     def setUp(self):
         counters.TRANSPORT = None
         counters._BASELINE_CACHE.clear()
+        counters._TOKENIZER_CACHE.clear()
         counters.RETRY_WAIT_SECONDS = 0
         counters.CALL_DELAY_SECONDS = 0
 
     def tearDown(self):
         counters.TRANSPORT = None
         counters._BASELINE_CACHE.clear()
+        counters._TOKENIZER_CACHE.clear()
 
 
 class TestApiStrategies(CounterTestCase):
@@ -232,6 +234,12 @@ class TestApiStrategies(CounterTestCase):
 
 @unittest.skipUnless(HAS_TOKENIZERS, "needs tokenizers")
 class TestHfLocal(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        for path in EXPECTED_HF_LOCAL:
+            if path not in counters._TOKENIZER_CACHE:
+                counters._TOKENIZER_CACHE[path] = Tokenizer.from_file(path)
+
     def test_hf_local_known_vectors(self):
         for path, expected in EXPECTED_HF_LOCAL.items():
             with self.subTest(path=path):
@@ -246,7 +254,7 @@ class TestHfLocal(unittest.TestCase):
         for path in EXPECTED_HF_LOCAL:
             with self.subTest(path=path):
                 direct = len(
-                    Tokenizer.from_file(path).encode(
+                    counters._TOKENIZER_CACHE[path].encode(
                         KNOWN_STRING, add_special_tokens=False
                     ).ids
                 )
@@ -260,7 +268,7 @@ class TestHfLocal(unittest.TestCase):
     def test_hf_local_no_special_tokens(self):
         for path in EXPECTED_HF_LOCAL:
             with self.subTest(path=path):
-                tok = Tokenizer.from_file(path)
+                tok = counters._TOKENIZER_CACHE[path]
                 raw = len(tok.encode(KNOWN_STRING, add_special_tokens=False).ids)
                 wrapped = len(tok.encode(KNOWN_STRING).ids)
                 self.assertLessEqual(raw, wrapped)
@@ -273,6 +281,11 @@ class TestHfLocal(unittest.TestCase):
     HAS_TIKTOKEN and not KIMI_LOCAL_MISSING, "needs tiktoken and vendored kimi dirs"
 )
 class TestKimiLocal(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        for path in EXPECTED_KIMI_LOCAL:
+            kimi.load_encoding(path)
+
     def test_kimi_local_known_vectors(self):
         for path, expected in EXPECTED_KIMI_LOCAL.items():
             with self.subTest(path=path):
@@ -288,7 +301,7 @@ class TestKimiLocal(unittest.TestCase):
         # as exactly that one special id
         for path in ("tokenizers/kimi-k3", "tokenizers/kimi-k3.1-pro"):
             with self.subTest(path=path):
-                enc = kimi.load_encoding(path)
+                enc = kimi._ENCODING_CACHE[path]
                 self.assertEqual(
                     enc.encode("<|end_of_msg|>", allowed_special="all"), [163586]
                 )
@@ -298,7 +311,7 @@ class TestKimiLocal(unittest.TestCase):
         # <|end_of_msg|>, which must fall back to multiple plain ids
         for path in ("tokenizers/kimi-k2.6", "tokenizers/kimi-k2.7-code"):
             with self.subTest(path=path):
-                enc = kimi.load_encoding(path)
+                enc = kimi._ENCODING_CACHE[path]
                 self.assertEqual(
                     enc.encode("<|im_end|>", allowed_special="all"), [163586]
                 )
@@ -309,9 +322,15 @@ class TestKimiLocal(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TIKTOKEN, "needs tiktoken")
 class TestTiktokenCrossCheck(unittest.TestCase):
+    _encoding = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls._encoding = tiktoken.get_encoding("o200k_base")
+
     def test_openai_encoding_vector(self):
         # same encoding name as the openai_api counter's live test
-        expected = len(tiktoken.get_encoding("o200k_base").encode(KNOWN_STRING))
+        expected = len(self._encoding.encode(KNOWN_STRING))
         self.assertEqual(expected, 15)
 
 
@@ -319,6 +338,7 @@ class LiveTestCase(unittest.TestCase):
     def setUp(self):
         counters.TRANSPORT = None
         counters._BASELINE_CACHE.clear()
+        counters._TOKENIZER_CACHE.clear()
 
 
 def live_key(strategy):
