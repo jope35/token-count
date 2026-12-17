@@ -22,7 +22,12 @@ PAT_STR = "|".join([
 CHUNK_CHARS = 400_000
 
 
+_ENCODING_CACHE = {}
+
+
 def load_encoding(tokenizer_dir: str) -> tiktoken.Encoding:
+    if tokenizer_dir in _ENCODING_CACHE:
+        return _ENCODING_CACHE[tokenizer_dir]
     ranks = load_tiktoken_bpe(os.path.join(tokenizer_dir, "tiktoken.model"))
     num_base = len(ranks)
     with open(
@@ -37,12 +42,14 @@ def load_encoding(tokenizer_dir: str) -> tiktoken.Encoding:
         added[str(i)]["content"] if str(i) in added else f"<|reserved_token_{i}|>": i
         for i in range(num_base, num_base + 256)
     }
-    return tiktoken.Encoding(
+    enc = tiktoken.Encoding(
         name=os.path.basename(os.path.normpath(tokenizer_dir)),
         pat_str=PAT_STR,
         mergeable_ranks=ranks,
         special_tokens=special_tokens,
     )
+    _ENCODING_CACHE[tokenizer_dir] = enc
+    return enc
 
 
 def count(enc: tiktoken.Encoding, text: str) -> int:
