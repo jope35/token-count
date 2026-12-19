@@ -75,7 +75,7 @@ The run status is `running`, `complete`, `partial`, `failed`, or `interrupted`. 
 `models/<model_id>.json` contains:
 
 - `schema_version`, `run_id`, `provider`, `model`, `family`, and `strategy`.
-- `started_at`, `finished_at`, and `status`.
+- `started_at`, `finished_at`, `status`, and `error`. The error is `null` or a model-level error message.
 - `input_set_sha256`, which links the result to the run manifest.
 - `tokenizer_files`, a list of `path` and `sha256` pairs. API strategies use an empty list.
 - `results`, with one entry per input. Each entry contains `file`, `file_type`, `sha256`, `chars`, `tokens`, and `note`.
