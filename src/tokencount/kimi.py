@@ -45,8 +45,12 @@ def load_encoding(tokenizer_dir: str) -> tiktoken.Encoding:
     )
 
 
-def count(enc: tiktoken.Encoding, text: str) -> int:
-    total = 0
+def token_ids(enc: tiktoken.Encoding, text: str) -> list[int]:
+    ids = []
     for start in range(0, len(text), CHUNK_CHARS):
-        total += len(enc.encode(text[start : start + CHUNK_CHARS], allowed_special="all"))
-    return total
+        ids.extend(enc.encode(text[start : start + CHUNK_CHARS], allowed_special="all"))
+    return ids
+
+
+def count(enc: tiktoken.Encoding, text: str) -> int:
+    return len(token_ids(enc, text))

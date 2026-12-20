@@ -1,4 +1,5 @@
 import time
+from dataclasses import dataclass
 
 import httpx
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_fixed
@@ -18,6 +19,12 @@ RETRY_WAIT_SECONDS = 1
 RETRY_ATTEMPTS = 5
 CALL_DELAY_SECONDS = 0.1
 _BASELINE_CACHE = {}
+
+
+@dataclass
+class CountResult:
+    count: int
+    output: dict
 
 
 class MissingKeyError(Exception):
@@ -48,21 +55,28 @@ def _post_json(url: str, *, headers: dict, payload: dict, params: dict = None) -
                     url, headers=headers, json=payload, params=params
                 )
                 if response.status_code in (400, 404):
-                    raise UnsupportedModelError(response.json())
+                    try:
+                        detail = response.json()
+                    except ValueError:
+                        detail = response.text
+                    raise UnsupportedModelError(detail)
                 response.raise_for_status()
                 time.sleep(CALL_DELAY_SECONDS)
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError as error:
+                    raise ValueError(response.text) from error
 
 
-def _count_openai_api(model_id: str, text: str, key: str) -> int:
+def _count_openai_api(model_id: str, text: str, key: str) -> CountResult:
     url = "https://api.openai.com/v1/responses/input_tokens"
     headers = {"Authorization": f"Bearer {key}"}
     payload = {"model": model_id, "input": text}
     response = _post_json(url, headers=headers, payload=payload)
-    return response["input_tokens"]
+    return CountResult(response["input_tokens"], response)
 
 
-def _count_anthropic_api(model_id: str, text: str, key: str) -> int:
+def _count_anthropic_api(model_id: str, text: str, key: str) -> CountResult:
     url = "https://api.anthropic.com/v1/messages/count_tokens"
     headers = {
         "anthropic-version": "2026-10-21",
@@ -73,19 +87,19 @@ def _count_anthropic_api(model_id: str, text: str, key: str) -> int:
         "messages": [{"role": "user", "content": text}],
     }
     response = _post_json(url, headers=headers, payload=payload)
-    return response["input_tokens"]
+    return CountResult(response["input_tokens"], response)
 
 
-def _count_google_api(model_id: str, text: str, key: str) -> int:
+def _count_google_api(model_id: str, text: str, key: str) -> CountResult:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:countTokens"
     headers = {}
     # CountTokensRequest takes `contents`, not a `prompt` field
     payload = {"contents": [{"role": "user", "parts": [{"text": text}]}]}
     response = _post_json(url, headers=headers, payload=payload, params={"key": key})
-    return response["totalTokens"]
+    return CountResult(response["totalTokens"], response)
 
 
-def _count_zai_api(model_id: str, text: str, key: str) -> int:
+def _count_zai_api(model_id: str, text: str, key: str) -> CountResult:
     url = "https://api.z.ai/api/paas/v4/tokenizer"
     headers = {"Authorization": f"Bearer {key}"}
     payload = {
@@ -93,10 +107,10 @@ def _count_zai_api(model_id: str, text: str, key: str) -> int:
         "messages": [{"role": "user", "content": text}],
     }
     response = _post_json(url, headers=headers, payload=payload)
-    return response["usage"]["prompt_tokens"]
+    return CountResult(response["usage"]["prompt_tokens"], response)
 
 
-def _count_kimi_api(model_id: str, text: str, key: str) -> int:
+def _count_kimi_api(model_id: str, text: str, key: str) -> CountResult:
     url = "https://api.moonshot.ai/v1/tokenizers/estimate-token-count"
     headers = {"Authorization": f"Bearer {key}"}
     payload = {
@@ -104,7 +118,7 @@ def _count_kimi_api(model_id: str, text: str, key: str) -> int:
         "messages": [{"role": "user", "content": text}],
     }
     response = _post_json(url, headers=headers, payload=payload)
-    return response["data"]["total_tokens"]
+    return CountResult(response["data"]["total_tokens"], response)
 
 
 _COUNTERS = {
@@ -122,8 +136,41 @@ def baseline_tokens(strategy: str, model_id: str, key: str) -> int:
     cache_key = (strategy, model_id)
     if cache_key not in _BASELINE_CACHE:
         # probe a 1-char user message; subtract its own token
-        _BASELINE_CACHE[cache_key] = _COUNTERS[strategy](model_id, "x", key) - 1
+        _BASELINE_CACHE[cache_key] = _COUNTERS[strategy](model_id, "x", key).count - 1
     return _BASELINE_CACHE[cache_key]
+
+
+def count_token_result(
+    strategy: str,
+    model_id: str,
+    text: str,
+    key: str | None = None,
+    tokenizer_file: str | None = None,
+) -> CountResult:
+    if strategy == "hf_local":
+        if tokenizer_file is None:
+            raise ValueError("hf_local requires tokenizer_file")
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(tokenizer_file)
+        # add_special_tokens=False: no post-processor wrapper, no baseline
+        ids = tok.encode(text, add_special_tokens=False).ids
+        return CountResult(len(ids), {"token_ids": ids})
+
+    if strategy == "kimi_local":
+        if tokenizer_file is None:
+            raise ValueError("kimi_local requires tokenizer_file")
+        from tokencount import kimi
+
+        ids = kimi.token_ids(kimi.load_encoding(tokenizer_file), text)
+        return CountResult(len(ids), {"token_ids": ids})
+
+    if key is None:
+        raise MissingKeyError(STRATEGY_KEY_ENV[strategy])
+
+    baseline = baseline_tokens(strategy, model_id, key)
+    result = _COUNTERS[strategy](model_id, text, key)
+    return CountResult(result.count - baseline, result.output)
 
 
 def count_tokens(
@@ -133,24 +180,4 @@ def count_tokens(
     key: str | None = None,
     tokenizer_file: str | None = None,
 ) -> int:
-    if strategy == "hf_local":
-        if tokenizer_file is None:
-            raise ValueError("hf_local requires tokenizer_file")
-        from tokenizers import Tokenizer
-
-        tok = Tokenizer.from_file(tokenizer_file)
-        # add_special_tokens=False: no post-processor wrapper, no baseline
-        return len(tok.encode(text, add_special_tokens=False).ids)
-
-    if strategy == "kimi_local":
-        if tokenizer_file is None:
-            raise ValueError("kimi_local requires tokenizer_file")
-        from tokencount import kimi
-
-        return kimi.count(kimi.load_encoding(tokenizer_file), text)
-
-    if key is None:
-        raise MissingKeyError(STRATEGY_KEY_ENV[strategy])
-
-    baseline = baseline_tokens(strategy, model_id, key)
-    return _COUNTERS[strategy](model_id, text, key) - baseline
+    return count_token_result(strategy, model_id, text, key, tokenizer_file).count

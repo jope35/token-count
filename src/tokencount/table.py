@@ -1,8 +1,24 @@
 import csv
+import json
 import os
+from pathlib import Path
 
+from tokencount import storage
 from tokencount.corpus import load_entries
 from tokencount.models import REGISTRY
+
+CSV_COLUMNS = [
+    "timestamp",
+    "provider",
+    "model",
+    "strategy",
+    "file",
+    "file_type",
+    "sha256",
+    "chars",
+    "tokens",
+    "note",
+]
 
 
 def dedup_key(row: dict) -> tuple:
@@ -18,15 +34,44 @@ def _note_rank(note: str) -> int:
 
 
 def _latest_rows(rows: list) -> list:
-    # results.csv is append-only and chronological: for a given
-    # (model, strategy, file) only the newest row counts, so a rerun against
-    # a re-downloaded corpus replaces the stale-sha rows instead of stacking.
+    # For a given (model, strategy, file), only the newest record counts.
+    # A repeated input replaces its stale-sha row instead of stacking counts.
     latest = {}
     for row in rows:
         key = (row["model"], row["strategy"], row["file"])
         if key not in latest or row["timestamp"] >= latest[key]["timestamp"]:
             latest[key] = row
     return list(latest.values())
+
+
+def derived_rows(run_dir: str) -> list[dict]:
+    rows = []
+    for record in storage.load_records(run_dir):
+        error = record["error"]
+        note = ""
+        if error is not None:
+            if error["kind"] == "missing_key":
+                note = error["message"]
+            elif error["kind"] == "unsupported_model":
+                note = "n/a"
+            else:
+                note = f"error: {error['message']}"
+        count = record["count"]
+        rows.append(
+            {
+                "timestamp": record["timestamp"],
+                "provider": record["provider"],
+                "model": record["model"],
+                "strategy": record["strategy"],
+                "file": record["file"],
+                "file_type": record["file_type"],
+                "sha256": record["sha256"],
+                "chars": str(record["chars"]),
+                "tokens": "" if count is None else str(count),
+                "note": note,
+            }
+        )
+    return rows
 
 
 def pivot(rows: list, models: list = None, file_types: list = None) -> tuple:
@@ -68,40 +113,82 @@ def _render_note(note: str) -> str:
     return "n/a"
 
 
-def render_markdown(pivot_result: tuple) -> str:
+def render_table_rows(pivot_result: tuple) -> tuple[list[str], list[dict]]:
     file_types, cells = pivot_result
-    lines = [
-        "| model | " + " | ".join(file_types) + " | Total |",
-        "|" + "---|" * (len(file_types) + 2),
-    ]
+    columns = ["model", *file_types, "Total"]
+    rows = []
     for model, model_cells in cells.items():
-        values = []
+        row = {"model": model}
         total = 0
         for file_type in file_types:
             value = model_cells.get(file_type, "n/a")
             if isinstance(value, int):
-                values.append(str(value))
                 total += value
             else:
-                values.append(_render_note(value))
-        values.append(str(total))
-        lines.append("| " + model + " | " + " | ".join(values) + " |")
+                value = _render_note(value)
+            row[file_type] = value
+        row["Total"] = total
+        rows.append(row)
+    return columns, rows
+
+
+def _render_markdown(columns: list[str], rows: list[dict]) -> str:
+    lines = [
+        "| model | " + " | ".join(columns[1:-1]) + " | Total |",
+        "|" + "---|" * len(columns),
+    ]
+    for row in rows:
+        values = [str(row[column]) for column in columns]
+        lines.append("| " + " | ".join(values) + " |")
     return "\n".join(lines) + "\n"
 
 
-def write_table(csv_path: str = "results/results.csv", out_path: str = "results/table.md") -> str:
-    rows = []
-    if os.path.exists(csv_path):
-        with open(csv_path, newline="") as f:
-            for row in csv.DictReader(f):
-                if None in row or any(v is None for v in row.values()):
-                    continue  # torn trailing line from a killed process
-                rows.append(row)
-    markdown = render_markdown(pivot(rows))
-    dirname = os.path.dirname(out_path)
-    if dirname:
-        os.makedirs(dirname, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(markdown)
-    print(markdown)
-    return markdown
+def render_markdown(pivot_result: tuple) -> str:
+    columns, rows = render_table_rows(pivot_result)
+    return _render_markdown(columns, rows)
+
+
+def write_derived_views(
+    csv_path: str = "results/results.csv",
+    markdown_path: str = "results/table.md",
+    json_path: str = "results/table.json",
+    runs_dir: str | None = None,
+) -> dict:
+    runs_root = Path(storage.RUNS_DIR if runs_dir is None else runs_dir).resolve()
+    output_paths = [
+        (path, Path(path).resolve())
+        for path in (csv_path, markdown_path, json_path)
+    ]
+    resolved_paths = [resolved for _, resolved in output_paths]
+    if len(set(resolved_paths)) != len(resolved_paths):
+        raise ValueError("derived output paths must be distinct")
+    for path, resolved_path in output_paths:
+        if resolved_path.is_relative_to(runs_root):
+            raise ValueError(f"derived output path is inside the runs root: {path}")
+    run_dirs = [path.resolve() for path in runs_root.iterdir() if path.is_dir()]
+    for path, resolved_path in output_paths:
+        if any(resolved_path.is_relative_to(run_path) for run_path in run_dirs):
+            raise ValueError(f"derived output path is inside a run directory: {path}")
+    run_dir = storage.latest_run_dir(runs_dir)
+    csv_rows = derived_rows(run_dir)
+    columns, rows = render_table_rows(pivot(csv_rows))
+    markdown = _render_markdown(columns, rows)
+    website_json = {
+        "run_id": storage.read_metadata(run_dir)["run_id"],
+        "columns": columns,
+        "rows": rows,
+    }
+    for path in (csv_path, markdown_path, json_path):
+        dirname = os.path.dirname(path)
+        if dirname:
+            os.makedirs(dirname, exist_ok=True)
+    with open(csv_path, "w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        writer.writerows(csv_rows)
+    with open(markdown_path, "w", encoding="utf-8") as stream:
+        stream.write(markdown)
+    with open(json_path, "w", encoding="utf-8") as stream:
+        json.dump(website_json, stream, indent=2)
+        stream.write("\n")
+    return website_json

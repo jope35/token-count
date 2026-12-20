@@ -1,6 +1,6 @@
 # token-count
 
-This tool counts, for every supported model, how many tokens that model's tokenizer produces for each file in a fixed corpus. It appends one row per (model, file) pair to `results/results.csv` and renders `results/table.md`, a Markdown table with one row per model and one column per file type plus a Total column.
+This tool counts the tokens that each supported model produces for each file in a fixed corpus. Each execution writes a new directory under `results/runs/`. It then rebuilds `results/results.csv`, `results/table.md`, and `results/table.json` from the latest finished run.
 
 ## Quickstart
 
@@ -12,11 +12,13 @@ This tool counts, for every supported model, how many tokens that model's tokeni
    PYTHONPATH=src .venv/bin/python -m tokencount
    ```
 
-The run downloads the corpus into `samples/` (cached unless `--fresh` is given), counts every (model, file) pair, appends rows to `results/results.csv`, and writes `results/table.md`. Run it again with `--fresh` to re-download the corpus and recount everything. A rerun without `--fresh` adds no new rows for unchanged files.
+The run downloads the corpus into `samples/` and reuses cached files unless `--fresh` is given. It counts every (model, file) pair and creates a fresh run directory. It rebuilds all three derived views after the run finishes. Every execution recounts every pair, even without `--fresh`.
 
-The run uses two paths. A family is one provider's group of models. The 5 API families run in parallel as separate processes, and each process counts its pairs through a pool of 4 (`API_CONCURRENCY`). The local deepseek and mistral families run one at a time afterwards. Each worker appends rows only to its own `results/pending/<family>.csv` (gitignored); after all workers finish, the orchestrator appends those pending files into `results/results.csv`. tqdm shows a corpus-fetch bar and one bar per family. With `--family <name>` the tool runs a single worker that writes `results/results.csv` directly.
+All existing CLI flags remain: `--family`, `--fresh`, `--results-csv`, and `--bar-position`. A custom `--results-csv` path places `table.md` and `table.json` beside that CSV.
 
-The five DeepSeek and Mistral models and the four local Kimi models are counted offline from the committed tokenizer files in `tokenizers/`, so they need no API key and work without network access once `samples/` is cached. The Kimi models (`kimi-k3.1-pro-local`, `kimi-k3-local`, `kimi-k2.7-code-local`, `kimi-k2.6-local`) are vendored as `tokenizers/<name>/{tiktoken.model,tokenizer_config.json}` and counted with tiktoken via the `kimi_local` strategy. The 16 API models need keys (see below); without a key their table cells render `key` instead of a number.
+The run uses two paths. A family is one provider's group of models. The 5 API families run in parallel as separate processes. Each process counts its pairs through a pool of 4 (`API_CONCURRENCY`). The local families run one at a time afterwards. All workers write JSONL records to the same new run directory. The parent marks the run complete or failed, then rebuilds the derived views. tqdm shows a corpus-fetch bar and one bar per family. With `--family <name>`, one worker finalizes its own run and rebuilds the views.
+
+The five DeepSeek and Mistral models and the four local Kimi models use the committed tokenizer files in `tokenizers/`. They need no API key. They work without network access once `samples/` is cached. This warm-cache offline behavior remains. The Kimi models (`kimi-k3.1-pro-local`, `kimi-k3-local`, `kimi-k2.7-code-local`, `kimi-k2.6-local`) are vendored as `tokenizers/<name>/{tiktoken.model,tokenizer_config.json}` and counted with tiktoken via the `kimi_local` strategy. The 16 API models need keys (see below). Without a key, their table cells render `key` instead of a number.
 
 ## Secrets
 
@@ -24,9 +26,44 @@ API keys come from the environment. Either export them (`OPENAI_API_KEY`, `ANTHR
 
 ## Results
 
-`results/results.csv` has one row per (model, file) pair with these columns: `timestamp, provider, model, strategy, file, file_type, sha256, chars, tokens, note`. The dedup key is `(model, strategy, file, sha256)`, so a changed file is recounted automatically on the next run.
+Each execution creates `results/runs/<run-id>/`. The run ID uses `<UTC strftime("%Y%m%dT%H%M%S.%fZ")>-<uuid4hex>`. Identical inputs receive different run IDs. Previous run directories do not change.
 
-`results/table.md` pivots the CSV: rows are models in registry order, columns are the corpus file types (`text, python, javascript, shell, rust, go`) plus `Total`. A cell is the sum of the token counts for that model and file type. A cell renders `key`, `error`, or `n/a` when the CSV rows carry a note (`missing key ...`, `error: ...`, `n/a`). `Total` sums the numeric cells of the row only.
+```text
+results/
+  runs/
+    <run-id>/
+      run.json
+      <provider>__<model>__<strategy>.jsonl
+  results.csv
+  table.md
+  table.json
+```
+
+`run.json` stores the run ID, UTC start and end times, status, Git commit, command-line arguments, input hashes, and tokenizer provenance. Each JSONL filename URL-quotes the provider, model, and strategy. It joins those parts with `__` and adds `.jsonl`. For example, `openai__gpt-6.2-astra__openai_api.jsonl` follows this convention.
+
+Each JSONL file stores one record per input file. Every record contains `timestamp`, `file`, `file_type`, `sha256`, `chars`, `count`, `output`, and `error`. For an API tokenizer, `output` contains only the final raw API response. Baseline probes and earlier retry responses do not appear there. For a local tokenizer, `output` contains token IDs, such as `{"token_ids": [101, 202]}`.
+
+If counting fails, `output` is `"NA"` and `count` is `null`. The `error` field contains structured failure details. A missing key has the error kind `missing_key`.
+
+The three derived views are disposable. They use only the latest finished run. A finished run has a non-null `ended_at`. The tool ignores running directories and selects the greatest `(started_at, run_id)` pair. Rebuilding the views does not change earlier runs.
+
+`results/results.csv` contains one row per (model, file) pair from that run. Its columns are `timestamp, provider, model, strategy, file, file_type, sha256, chars, tokens, note`. The file contains no history from earlier runs.
+
+`results/table.md` pivots the same run. Rows are models in registry order. Columns are the corpus file types (`text, python, javascript, shell, rust, go`) plus `Total`. A cell sums the numeric token counts for that model and file type. A cell renders `key`, `error`, or `n/a` for those failures. `Total` sums only the numeric cells.
+
+`results/table.json` contains the same table data with this shape:
+
+```json
+{
+  "run_id": "<latest run ID>",
+  "columns": ["model", "text", "Total"],
+  "rows": [
+    {"model": "deepseek-flash", "text": 9, "Total": 9}
+  ]
+}
+```
+
+`columns` lists the table column names. `rows` contains one object per model. Each object uses those column names as keys. File-type cells contain numbers or `key`, `error`, or `n/a`. `Total` is numeric.
 
 ## Tests
 
