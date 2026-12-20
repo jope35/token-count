@@ -1,33 +1,23 @@
 import argparse
-import csv
 import os
-import shutil
+import re
 import subprocess
+import sys
 from subprocess import TimeoutExpired
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from functools import partial
+from urllib.parse import unquote_plus
 
+import httpx
 from tqdm import tqdm
 
-from tokencount import counters, table
+from tokencount import counters, storage, table
 from tokencount.corpus import fetch_corpus, load_entries
 from tokencount.models import REGISTRY, models_for_family
 
-CSV_COLUMNS = [
-    "timestamp",
-    "provider",
-    "model",
-    "strategy",
-    "file",
-    "file_type",
-    "sha256",
-    "chars",
-    "tokens",
-    "note",
-]
+CSV_COLUMNS = table.CSV_COLUMNS
 RESULTS_CSV = "results/results.csv"
-PENDING_DIR = "results/pending/"
+RUNS_DIR = storage.RUNS_DIR
 API_CONCURRENCY = 4
 
 SECRET_KEYS = sorted({m.key_env for m in REGISTRY if m.key_env})
@@ -37,11 +27,13 @@ def route_env(family: str) -> str:
     return ".venv"
 
 
-def family_env(family: str, secrets: dict) -> dict:
+def family_env(family: str, secrets: dict, run_dir: str | None = None) -> dict:
     env = {"PYTHONPATH": "src"}
     key_env = models_for_family(family)[0].key_env
     if key_env in secrets:
         env[key_env] = secrets[key_env]
+    if run_dir is not None:
+        env["TOKENCOUNT_RUN_DIR"] = run_dir
     return env
 
 
@@ -72,103 +64,189 @@ def resolve_secrets(dotenv_path: str = ".env") -> dict:
     return secrets
 
 
-def _is_numeric(tokens: str) -> bool:
+_URL_RE = re.compile(
+    r"https?://[^\s\"'<>]+|/[^\s\"'<>]*\?[^\s\"'<>]*", re.IGNORECASE
+)
+_QUERY_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_-]*=[^\s\"'<>]*")
+_SENSITIVE_ASSIGNMENT_RE = re.compile(
+    r"\b(?:api[-_]?key|key|token|access[-_]?token|auth(?:orization)?|"
+    r"secret|password|credential)\s*=\s*[^\s&;,\"'<>]+",
+    re.IGNORECASE,
+)
+_SENSITIVE_KEYS = {
+    "api_key",
+    "api-key",
+    "key",
+    "token",
+    "access_token",
+    "access-token",
+    "auth",
+    "authorization",
+    "secret",
+    "password",
+    "credential",
+}
+
+
+def _redact_error(value, key):
+    def clean(text):
+        text = _URL_RE.sub("[redacted]", text)
+        text = _QUERY_RE.sub("[redacted]", text)
+        text = _SENSITIVE_ASSIGNMENT_RE.sub("[redacted]", text)
+        if not key:
+            return text
+        if len(key) == 1:
+            pattern = rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])"
+            return re.sub(pattern, "[redacted]", text)
+        return text.replace(key, "[redacted]")
+
+    def walk(item):
+        if isinstance(item, str):
+            candidate = item
+            redacted = False
+            while True:
+                cleaned = clean(candidate)
+                if cleaned != candidate:
+                    redacted = True
+                decoded = unquote_plus(cleaned)
+                if decoded == cleaned:
+                    return cleaned if redacted else item
+                candidate = decoded
+        if isinstance(item, list):
+            return [walk(entry) for entry in item]
+        if isinstance(item, tuple):
+            return tuple(walk(entry) for entry in item)
+        if isinstance(item, dict):
+            cleaned = {}
+            for entry_key, entry in item.items():
+                clean_key = walk(entry_key) if isinstance(entry_key, str) else entry_key
+                if isinstance(entry_key, str) and entry_key.lower() in _SENSITIVE_KEYS:
+                    cleaned[clean_key] = "[redacted]"
+                else:
+                    cleaned[clean_key] = walk(entry)
+            return cleaned
+        return item
+
+    return walk(value)
+
+
+def count_sample(model, sample, key) -> dict:
     try:
-        int(tokens)
-        return True
-    except ValueError:
-        return False
-
-
-def read_dedup_keys(csv_path: str) -> set:
-    keys = set()
-    if not os.path.exists(csv_path):
-        return keys
-    with open(csv_path, newline="") as f:
-        for row in csv.DictReader(f):
-            if any(row.get(col) is None for col in CSV_COLUMNS):
-                continue  # torn trailing line from a killed process
-            note = row["note"]
-            if (
-                _is_numeric(row["tokens"])
-                or note == "n/a"
-                or note.startswith("missing key ")
-            ):
-                keys.add((row["model"], row["strategy"], row["file"], row["sha256"]))
-    return keys
-
-
-def append_row(csv_path: str, row: dict) -> None:
-    dirname = os.path.dirname(csv_path)
-    if dirname:
-        os.makedirs(dirname, exist_ok=True)
-    new_file = not os.path.exists(csv_path)
-    with open(csv_path, "a", newline="") as f:
-        writer = csv.writer(f)
-        if new_file:
-            writer.writerow(CSV_COLUMNS)
-        writer.writerow([row[col] for col in CSV_COLUMNS])
-
-
-def count_sample(model, sample, key) -> tuple:
-    try:
-        tokens = counters.count_tokens(
+        result = counters.count_token_result(
             model.strategy,
             model.model,
             sample.text,
             key=key,
             tokenizer_file=model.tokenizer_file,
         )
-        return str(tokens), ""
-    except counters.MissingKeyError as e:
-        return "", f"missing key {e.env}"
-    except counters.UnsupportedModelError:
-        return "", "n/a"
-    except Exception as e:
-        return "", f"error: {e}"
+        return {"count": result.count, "output": result.output, "error": None}
+    except counters.MissingKeyError as error:
+        return {
+            "count": None,
+            "output": "NA",
+            "error": {
+                "kind": "missing_key",
+                "message": _redact_error(f"missing key {error.env}", key),
+            },
+        }
+    except counters.UnsupportedModelError as error:
+        return {
+            "count": None,
+            "output": "NA",
+            "error": {
+                "kind": "unsupported_model",
+                "message": _redact_error(str(error), key),
+                "detail": _redact_error(error.args[0], key),
+            },
+        }
+    except httpx.HTTPStatusError as error:
+        try:
+            response_detail = error.response.json()
+        except ValueError:
+            response_detail = error.response.text
+        return {
+            "count": None,
+            "output": "NA",
+            "error": {
+                "kind": "http_error",
+                "message": _redact_error(
+                    f"HTTP {error.response.status_code}", key
+                ),
+                "response": _redact_error(response_detail, key),
+            },
+        }
+    except Exception as error:
+        return {
+            "count": None,
+            "output": "NA",
+            "error": {
+                "kind": "error",
+                "message": _redact_error(str(error), key),
+            },
+        }
 
 
 def _count_one(item, key) -> dict:
     model, sample = item
-    tokens, note = count_sample(model, sample, key)
     return {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "provider": model.provider,
-        "model": model.model,
-        "strategy": model.strategy,
+        "timestamp": storage.utc_timestamp(),
         "file": sample.path,
         "file_type": sample.file_type,
         "sha256": sample.sha256,
-        "chars": str(sample.chars),
-        "tokens": tokens,
-        "note": note,
+        "chars": sample.chars,
+        **count_sample(model, sample, key),
     }
 
 
 def run_worker(
-    family: str, fresh: bool = False, results_csv: str = None, bar_position: int = 0
+    family: str,
+    fresh: bool = False,
+    results_csv: str | None = None,
+    bar_position: int = 0,
+    run_dir: str | None = None,
+    command_line: list[str] | None = None,
 ) -> int:
-    csv_path = results_csv or RESULTS_CSV
-    samples = fetch_corpus(load_entries(), fresh=fresh, show_progress=False)
-    # dedup reads the main results.csv, not the pending write target
-    deduped = set() if fresh else read_dedup_keys(RESULTS_CSV)
+    owning_worker = run_dir is None
     models = models_for_family(family)
-    key = os.environ.get(models[0].key_env) if models[0].key_env else None
-    items = [
-        (model, sample)
-        for model in models
-        for sample in samples
-        if (model.model, model.strategy, sample.path, sample.sha256) not in deduped
-    ]
-    bar = dict(desc=family, unit="pair", position=bar_position, leave=True, disable=None)
-    if models[0].strategy in counters.LOCAL_STRATEGIES:
-        for item in tqdm(items, **bar):
-            append_row(csv_path, _count_one(item, key))
+    if not models:
+        raise ValueError(f"unknown family: {family}")
+    if owning_worker:
+        samples = fetch_corpus(load_entries(), fresh=fresh, show_progress=False)
+        run_dir = storage.create_run(
+            samples, models, command_line or [], runs_dir=RUNS_DIR
+        )
     else:
-        # only the main thread appends rows, so append_row needs no lock
-        with ThreadPoolExecutor(max_workers=API_CONCURRENCY) as pool:
-            for row in tqdm(pool.map(partial(_count_one, key=key), items), **bar):
-                append_row(csv_path, row)
+        samples = storage.load_samples(run_dir)
+    try:
+        key = os.environ.get(models[0].key_env) if models[0].key_env else None
+        items = [(model, sample) for model in models for sample in samples]
+        bar = dict(
+            desc=family, unit="pair", position=bar_position, leave=True, disable=None
+        )
+
+        def write_record(item, record):
+            model = item[0]
+            result_file = storage.result_filename(
+                model.provider, model.model, model.strategy
+            )
+            storage.append_record(run_dir, result_file, record)
+
+        if models[0].strategy in counters.LOCAL_STRATEGIES:
+            for item in tqdm(items, **bar):
+                write_record(item, _count_one(item, key))
+        else:
+            with ThreadPoolExecutor(max_workers=API_CONCURRENCY) as pool:
+                records = tqdm(pool.map(partial(_count_one, key=key), items), **bar)
+                for item, record in zip(items, records):
+                    write_record(item, record)
+    except BaseException:
+        if owning_worker:
+            storage.finish_run(run_dir, "failed")
+            render_results(results_csv)
+        raise
+    if owning_worker:
+        storage.finish_run(run_dir, "complete")
+        render_results(results_csv)
     return 0
 
 
@@ -184,25 +262,22 @@ def split_families(families) -> tuple[list, list]:
     return api_families, local_families
 
 
-def aggregate_results(pending_dir=PENDING_DIR, csv_path=RESULTS_CSV) -> int:
-    count = 0
-    if os.path.isdir(pending_dir):
-        for name in sorted(os.listdir(pending_dir)):
-            if not name.endswith(".csv"):
-                continue
-            with open(os.path.join(pending_dir, name), newline="") as f:
-                for row in csv.DictReader(f):
-                    if any(row.get(col) is None for col in CSV_COLUMNS):
-                        continue  # torn trailing line from a killed process
-                    append_row(csv_path, row)
-                    count += 1
-    if os.path.exists(pending_dir):
-        shutil.rmtree(pending_dir)
-    return count
-
-
-def render_results() -> None:
-    table.write_table()
+def render_results(results_csv: str | None = None) -> None:
+    if results_csv is None:
+        csv_path = RESULTS_CSV
+        markdown_path = "results/table.md"
+        json_path = "results/table.json"
+    else:
+        csv_path = results_csv
+        dirname = os.path.dirname(results_csv)
+        markdown_path = os.path.join(dirname, "table.md")
+        json_path = os.path.join(dirname, "table.json")
+    table.write_derived_views(
+        csv_path=csv_path,
+        markdown_path=markdown_path,
+        json_path=json_path,
+        runs_dir=RUNS_DIR,
+    )
 
 
 def main(argv=None) -> int:
@@ -211,70 +286,89 @@ def main(argv=None) -> int:
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--results-csv", default=None)
     parser.add_argument("--bar-position", type=int, default=0)
-    args = parser.parse_args(argv)
+    command_line = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(command_line)
 
     if args.family:
+        if not models_for_family(args.family):
+            parser.error(f"unknown family: {args.family}")
         return run_worker(
             args.family,
             fresh=args.fresh,
             results_csv=args.results_csv,
             bar_position=args.bar_position,
+            run_dir=os.environ.get("TOKENCOUNT_RUN_DIR"),
+            command_line=command_line,
         )
 
     secrets = resolve_secrets()
-    shutil.rmtree(PENDING_DIR, ignore_errors=True)  # wipe stale pending rows
-    fetch_corpus(load_entries(), fresh=args.fresh)
+    samples = fetch_corpus(load_entries(), fresh=args.fresh)
+    run_dir = storage.create_run(
+        samples, REGISTRY, command_line, runs_dir=RUNS_DIR
+    )
     families = sorted({m.family for m in REGISTRY})
     api_families, local_families = split_families(families)
     returncodes = []
     procs = []
-    for i, family in enumerate(api_families):
-        cmd = [
-            f"{route_env(family)}/bin/python",
-            "-m",
-            "tokencount",
-            "--family",
-            family,
-            "--bar-position",
-            str(i),
-            "--results-csv",
-            os.path.join(PENDING_DIR, f"{family}.csv"),
-        ]
-        if args.fresh:
-            cmd.append("--fresh")
-        procs.append(subprocess.Popen(cmd, env=family_env(family, secrets)))
     try:
+        for i, family in enumerate(api_families):
+            cmd = [
+                f"{route_env(family)}/bin/python",
+                "-m",
+                "tokencount",
+                "--family",
+                family,
+                "--bar-position",
+                str(i),
+            ]
+            if args.fresh:
+                cmd.append("--fresh")
+            procs.append(
+                subprocess.Popen(cmd, env=family_env(family, secrets, run_dir=run_dir))
+            )
         for proc in procs:
             returncodes.append(proc.wait())
-    except KeyboardInterrupt:
+        for family in local_families:
+            cmd = [
+                f"{route_env(family)}/bin/python",
+                "-m",
+                "tokencount",
+                "--family",
+                family,
+                "--bar-position",
+                "0",
+            ]
+            if args.fresh:
+                cmd.append("--fresh")
+            proc = subprocess.run(
+                cmd, env=family_env(family, secrets, run_dir=run_dir), check=False
+            )
+            returncodes.append(proc.returncode)
+    except BaseException as error:
         for proc in procs:
             if proc.poll() is None:
                 proc.terminate()
         for proc in procs:
-            try:
-                proc.wait(timeout=5)
-            except TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            except KeyboardInterrupt:
-                pass  # a second Ctrl-C while reaping must not escape the handler
-        return 1  # no aggregation, no render; results/results.csv untouched
-    for family in local_families:
-        cmd = [
-            f"{route_env(family)}/bin/python",
-            "-m",
-            "tokencount",
-            "--family",
-            family,
-            "--bar-position",
-            "0",
-            "--results-csv",
-            os.path.join(PENDING_DIR, f"{family}.csv"),
-        ]
-        if args.fresh:
-            cmd.append("--fresh")
-        proc = subprocess.run(cmd, env=family_env(family, secrets), check=False)
-        returncodes.append(proc.returncode)
-    aggregate_results(PENDING_DIR, RESULTS_CSV)
-    render_results()
-    return 0 if all(rc == 0 for rc in returncodes) else 1
+            timeout = 5
+            while True:
+                try:
+                    if timeout is None:
+                        proc.wait()
+                    else:
+                        proc.wait(timeout=timeout)
+                    break
+                except TimeoutExpired:
+                    proc.kill()
+                    timeout = None
+                except KeyboardInterrupt:
+                    proc.kill()
+                    timeout = None
+        storage.finish_run(run_dir, "failed")
+        render_results(args.results_csv)
+        if isinstance(error, KeyboardInterrupt):
+            return 1
+        raise
+    status = "complete" if all(rc == 0 for rc in returncodes) else "failed"
+    storage.finish_run(run_dir, status)
+    render_results(args.results_csv)
+    return 0 if status == "complete" else 1

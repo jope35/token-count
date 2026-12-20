@@ -1,9 +1,12 @@
 import csv
-import os
+import json
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from tokencount import table
+from tokencount import storage, table
+from tokencount.models import Model
 
 
 def make_row(
@@ -131,6 +134,13 @@ class TestRenderMarkdown(unittest.TestCase):
         # a model with no rows renders n/a cells and Total 0
         self.assertEqual(lines[3], "| m2 | n/a | n/a | n/a | n/a | 0 |")
 
+    def test_empty_file_types_keep_legacy_header(self):
+        pivot = table.pivot([], models=["m"], file_types=[])
+        self.assertEqual(
+            table.render_markdown(pivot),
+            "| model |  | Total |\n|---|---|\n| m | 0 |\n",
+        )
+
 
 class TestDedupKey(unittest.TestCase):
     def test_same_key_ignoring_timestamp_and_tokens(self):
@@ -144,74 +154,313 @@ class TestDedupKey(unittest.TestCase):
         self.assertNotEqual(table.dedup_key(a), table.dedup_key(d))
 
 
-class TestWriteTable(unittest.TestCase):
-    HEADER = "| model | text | python | javascript | shell | rust | go | Total |"
+def make_record(count, error=None, file="samples/text/France", output=None):
+    return {
+        "timestamp": "2026-12-20T10:00:00.000000Z",
+        "file": file,
+        "sha256": "abc",
+        "file_type": "text",
+        "chars": 5,
+        "count": count,
+        "output": {"token_ids": [1, 2, 3]} if output is None else output,
+        "error": error,
+    }
 
-    def write_csv(self, path, rows, torn=None):
-        columns = [
-            "timestamp",
-            "provider",
-            "model",
-            "strategy",
-            "file",
-            "file_type",
-            "sha256",
-            "chars",
-            "tokens",
-            "note",
-        ]
-        with open(path, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(columns)
-            for r in rows:
-                w.writerow([r[c] for c in columns])
-            if torn:
-                f.write(torn)
 
-    def test_write_table_skips_torn_trailing_row(self):
-        with tempfile.TemporaryDirectory() as d:
-            csv_path = os.path.join(d, "results.csv")
-            md_path = os.path.join(d, "table.md")
-            good = make_row(
-                model="mistral-large-4",
-                strategy="hf_local",
-                file="samples/python/public-apis",
-                file_type="python",
-                tokens="7",
+def snapshot(run_dir):
+    root = Path(run_dir)
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+class TestDerivedViews(unittest.TestCase):
+    model = Model(
+        provider="deepseek",
+        model="deepseek-flash",
+        family="deepseek",
+        strategy="hf_local",
+        key_env=None,
+    )
+
+    def create_run(self, runs_dir, run_id, started_at, records, finished=True):
+        with mock.patch(
+            "tokencount.storage.subprocess.check_output",
+            return_value="mocked-commit\n",
+        ), mock.patch(
+            "tokencount.storage._run_id", return_value=run_id
+        ), mock.patch(
+            "tokencount.storage.utc_timestamp", return_value=started_at
+        ):
+            run_dir = storage.create_run(
+                [], [self.model], [], runs_dir=runs_dir
             )
-            self.write_csv(
-                csv_path, [good], torn="2026-11-24T00:00:00+00:00,deepseek-flash"
-            )
-            md = table.write_table(csv_path=csv_path, out_path=md_path)
-        self.assertEqual(md.splitlines()[0], self.HEADER)
-        row = next(l for l in md.splitlines() if l.startswith("| mistral-large-4 |"))
-        self.assertEqual(
-            row, "| mistral-large-4 | n/a | 7 | n/a | n/a | n/a | n/a | 7 |"
+        result_file = storage.result_filename(
+            self.model.provider, self.model.model, self.model.strategy
         )
-        # the torn row's model got no cell derived from it
-        ds = next(l for l in md.splitlines() if l.startswith("| deepseek-flash |"))
-        self.assertTrue(ds.endswith("| 0 |"))
+        for record in records:
+            storage.append_record(run_dir, result_file, record)
+        if finished:
+            with mock.patch(
+                "tokencount.storage.utc_timestamp", return_value=started_at
+            ):
+                storage.finish_run(run_dir, "complete")
+        return run_dir
 
-    def test_write_table_roundtrip(self):
-        with tempfile.TemporaryDirectory() as d:
-            csv_path = os.path.join(d, "results.csv")
-            md_path = os.path.join(d, "table.md")
-            good = make_row(
-                model="deepseek-flash",
-                strategy="hf_local",
-                file="samples/text/France",
-                file_type="text",
-                tokens="42",
+    def test_all_views_use_only_latest_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runs_dir = str(root / "runs")
+            older = self.create_run(
+                runs_dir,
+                "older",
+                "2026-12-20T10:00:00Z",
+                [make_record(count=1)],
             )
-            self.write_csv(csv_path, [good])
-            md = table.write_table(csv_path=csv_path, out_path=md_path)
-            with open(md_path, encoding="utf-8") as f:
-                self.assertEqual(md, f.read())
-            self.assertEqual(md.splitlines()[0], self.HEADER)
-            row = next(l for l in md.splitlines() if l.startswith("| deepseek-flash |"))
-            self.assertEqual(
-                row, "| deepseek-flash | 42 | n/a | n/a | n/a | n/a | n/a | 42 |"
+            newer_run_id = "newer"
+            newer = self.create_run(
+                runs_dir,
+                newer_run_id,
+                "2026-12-20T10:00:01Z",
+                [make_record(count=9)],
             )
+            self.create_run(
+                runs_dir,
+                "running",
+                "2026-12-20T10:00:02Z",
+                [make_record(count=100)],
+                finished=False,
+            )
+            before_snapshots = {path: snapshot(path) for path in (older, newer)}
+            csv_path = root / "derived" / "results.csv"
+            markdown_path = root / "derived" / "table.md"
+            json_path = root / "derived" / "table.json"
+
+            result = table.write_derived_views(
+                csv_path=str(csv_path),
+                markdown_path=str(markdown_path),
+                json_path=str(json_path),
+                runs_dir=runs_dir,
+            )
+
+            with csv_path.open(newline="", encoding="utf-8") as stream:
+                csv_rows = list(csv.DictReader(stream))
+            markdown = markdown_path.read_text(encoding="utf-8")
+            website_json = json.loads(json_path.read_text(encoding="utf-8"))
+            after_snapshots = {path: snapshot(path) for path in (older, newer)}
+
+        self.assertEqual([row["tokens"] for row in csv_rows], ["9"])
+        self.assertIn("| deepseek-flash | 9 |", markdown)
+        self.assertNotIn("100", markdown)
+        self.assertEqual(website_json["run_id"], newer_run_id)
+        self.assertEqual(before_snapshots, after_snapshots)
+        self.assertEqual(result, website_json)
+        deepseek_row = next(
+            row for row in website_json["rows"] if row["model"] == "deepseek-flash"
+        )
+        self.assertEqual(deepseek_row["text"], 9)
+        self.assertIsInstance(deepseek_row["text"], int)
+        self.assertEqual(deepseek_row["Total"], 9)
+        self.assertIsInstance(deepseek_row["Total"], int)
+        self.assertEqual(
+            [
+                "timestamp",
+                "provider",
+                "model",
+                "strategy",
+                "file",
+                "file_type",
+                "sha256",
+                "chars",
+                "tokens",
+                "note",
+            ],
+            table.CSV_COLUMNS,
+        )
+        self.assertEqual(table.CSV_COLUMNS, list(csv_rows[0]))
+
+        def cells(line):
+            return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+        lines = markdown.splitlines()
+        self.assertEqual(website_json["columns"], cells(lines[0]))
+        self.assertEqual(
+            [
+                [str(row[column]) for column in website_json["columns"]]
+                for row in website_json["rows"]
+            ],
+            [cells(line) for line in lines[2:]],
+        )
+
+    def test_rejects_resolved_outputs_inside_any_run_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runs_dir = str(root / "runs")
+            older = self.create_run(
+                runs_dir,
+                "older",
+                "2026-12-20T10:00:00Z",
+                [make_record(count=1)],
+            )
+            newer = self.create_run(
+                runs_dir,
+                "newer",
+                "2026-12-20T10:00:01Z",
+                [make_record(count=9)],
+            )
+            running = self.create_run(
+                runs_dir,
+                "running",
+                "2026-12-20T10:00:02Z",
+                [make_record(count=100)],
+                finished=False,
+            )
+            run_dirs = (older, newer, running)
+            before_snapshots = {path: snapshot(path) for path in run_dirs}
+            cases = (
+                ("csv_path", older),
+                ("markdown_path", newer),
+                ("json_path", running),
+            )
+            for target, run_dir in cases:
+                with self.subTest(target=target, run_dir=run_dir):
+                    output_dir = Path(run_dir) / "new-output"
+                    paths = {
+                        "csv_path": str(root / f"{target}-results.csv"),
+                        "markdown_path": str(root / f"{target}-table.md"),
+                        "json_path": str(root / f"{target}-table.json"),
+                    }
+                    paths[target] = str(output_dir / ".." / f"{target}.derived")
+                    with self.assertRaises(ValueError):
+                        table.write_derived_views(**paths, runs_dir=runs_dir)
+                    self.assertFalse(output_dir.exists())
+                    self.assertFalse(
+                        (Path(run_dir) / f"{target}.derived").exists()
+                    )
+                    for key, path in paths.items():
+                        if key != target:
+                            self.assertFalse(Path(path).exists(), key)
+            after_snapshots = {path: snapshot(path) for path in run_dirs}
+
+        self.assertEqual(before_snapshots, after_snapshots)
+
+    def test_rejects_outputs_inside_runs_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runs_dir = root / "runs"
+            older = self.create_run(
+                str(runs_dir),
+                "older",
+                "2026-12-20T10:00:00Z",
+                [make_record(count=1)],
+            )
+            before = snapshot(older)
+            derived_root = runs_dir / "derived"
+            for target in ("csv_path", "markdown_path", "json_path"):
+                with self.subTest(target=target):
+                    paths = {
+                        "csv_path": str(root / "results.csv"),
+                        "markdown_path": str(root / "table.md"),
+                        "json_path": str(root / "table.json"),
+                    }
+                    paths[target] = str(derived_root / f"{target}.out")
+                    with self.assertRaises(ValueError):
+                        table.write_derived_views(**paths, runs_dir=str(runs_dir))
+                    self.assertFalse(derived_root.exists())
+                    for key, path in paths.items():
+                        if key != target:
+                            self.assertFalse(Path(path).exists(), key)
+            self.assertEqual(snapshot(older), before)
+
+    def test_rejects_duplicate_resolved_output_paths_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runs_dir = root / "runs"
+            self.create_run(
+                str(runs_dir),
+                "run",
+                "2026-12-20T10:00:00Z",
+                [make_record(count=1)],
+            )
+            views = root / "views"
+            csv_path = views / "results.csv"
+            markdown_path = views / "table.md"
+            json_path = views / "table.json"
+            table.write_derived_views(
+                csv_path=str(csv_path),
+                markdown_path=str(markdown_path),
+                json_path=str(json_path),
+                runs_dir=str(runs_dir),
+            )
+            before = {
+                path: path.read_bytes()
+                for path in (csv_path, markdown_path, json_path)
+            }
+            nested = views / "nested"
+            nested.mkdir()
+            for alias in (markdown_path, json_path):
+                with self.subTest(alias=alias.name):
+                    paths = {
+                        "csv_path": str(nested / ".." / alias.name),
+                        "markdown_path": str(markdown_path),
+                        "json_path": str(json_path),
+                    }
+                    with self.assertRaises(ValueError):
+                        table.write_derived_views(**paths, runs_dir=str(runs_dir))
+                    self.assertEqual(
+                        {path: path.read_bytes() for path in before}, before
+                    )
+
+    def test_error_kinds_keep_legacy_notes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runs_dir = str(root / "runs")
+            records = [
+                make_record(
+                    count=None,
+                    error={"kind": "missing_key", "message": "missing key API_KEY"},
+                    file="samples/text/missing",
+                ),
+                make_record(
+                    count=None,
+                    error={
+                        "kind": "unsupported_model",
+                        "message": "unsupported",
+                        "detail": "raw detail",
+                    },
+                    file="samples/text/unsupported",
+                ),
+                make_record(
+                    count=None,
+                    error={"kind": "http_error", "message": "boom"},
+                    file="samples/text/error",
+                    output={"private": "raw-response"},
+                ),
+            ]
+            self.create_run(
+                runs_dir, "errors", "2026-12-20T10:00:00Z", records
+            )
+            csv_path = root / "results.csv"
+            table.write_derived_views(
+                csv_path=str(csv_path),
+                markdown_path=str(root / "table.md"),
+                json_path=str(root / "table.json"),
+                runs_dir=runs_dir,
+            )
+            csv_text = csv_path.read_text(encoding="utf-8")
+            with csv_path.open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+
+        self.assertEqual(
+            [row["note"] for row in rows],
+            ["missing key API_KEY", "n/a", "error: boom"],
+        )
+        self.assertEqual([row["tokens"] for row in rows], ["", "", ""])
+        self.assertEqual([row["chars"] for row in rows], ["5", "5", "5"])
+        self.assertNotIn("raw-response", csv_text)
+        self.assertNotIn("raw detail", csv_text)
 
 
 if __name__ == "__main__":

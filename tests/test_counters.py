@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest import mock
 
 import httpx
 
@@ -103,6 +104,29 @@ class TestApiStrategies(CounterTestCase):
         counters.count_tokens("anthropic_api", "claude-sonnet-5-5", "ab", key="k")
         counters.count_tokens("anthropic_api", "claude-sonnet-5-5", "abcd", key="k")
         self.assertEqual(seen, ["x", "ab", "abcd"])
+
+    def test_anthropic_detail_keeps_only_final_raw_response(self):
+        seen_texts = []
+        responses = iter(
+            [
+                httpx.Response(
+                    200, json={"input_tokens": 11, "request_id": "baseline"}
+                ),
+                httpx.Response(429, json={"error": "rate limited"}),
+                httpx.Response(200, json={"input_tokens": 15, "request_id": "final"}),
+            ]
+        )
+
+        def handler(request):
+            text = json.loads(request.content)["messages"][0]["content"]
+            seen_texts.append(text)
+            return next(responses)
+
+        use_mock(handler)
+        result = counters.count_token_result("anthropic_api", "m", "abc", key="k")
+        self.assertEqual(result.count, 5)
+        self.assertEqual(result.output, {"input_tokens": 15, "request_id": "final"})
+        self.assertEqual(seen_texts, ["x", "abc", "abc"])
 
     def test_google_route_query_key_and_zero_baseline(self):
         calls = []
@@ -213,6 +237,24 @@ class TestApiStrategies(CounterTestCase):
         with self.assertRaises(counters.UnsupportedModelError):
             counters.count_tokens("zai_api", "glm-5.4", "x", key="k")
 
+    def test_400_and_404_plain_text_preserve_response_body(self):
+        for status in (400, 404):
+            with self.subTest(status=status):
+                body = f"plain error {status}"
+
+                def handler(request, status=status, body=body):
+                    return httpx.Response(status, text=body)
+
+                use_mock(handler)
+                with self.assertRaises(counters.UnsupportedModelError) as cm:
+                    counters.count_tokens("openai_api", "m", "x", key="k")
+                self.assertEqual(cm.exception.args[0], body)
+
+    def test_success_parse_error_preserves_response_body(self):
+        use_mock(lambda request: httpx.Response(200, text="plain success body"))
+        with self.assertRaisesRegex(ValueError, "plain success body"):
+            counters.count_tokens("openai_api", "m", "x", key="k")
+
     def test_baseline_zero_for_openai_and_google_without_http(self):
         def handler(request):
             raise AssertionError("no HTTP call expected")
@@ -257,6 +299,18 @@ class TestHfLocal(unittest.TestCase):
                     direct,
                 )
 
+    def test_detail_includes_token_ids(self):
+        for path in EXPECTED_HF_LOCAL:
+            with self.subTest(path=path):
+                direct = Tokenizer.from_file(path).encode(
+                    KNOWN_STRING, add_special_tokens=False
+                ).ids
+                result = counters.count_token_result(
+                    "hf_local", "x", KNOWN_STRING, tokenizer_file=path
+                )
+                self.assertEqual(result.count, len(result.output["token_ids"]))
+                self.assertEqual(result.output["token_ids"], direct)
+
     def test_hf_local_no_special_tokens(self):
         for path in EXPECTED_HF_LOCAL:
             with self.subTest(path=path):
@@ -267,6 +321,34 @@ class TestHfLocal(unittest.TestCase):
                 # current files use a ByteLevel post-processor that adds no
                 # specials; a future TemplateProcessing file must fail visibly
                 self.assertEqual(raw, wrapped)
+
+
+@unittest.skipUnless(HAS_TIKTOKEN, "needs tiktoken")
+class TestKimiChunking(unittest.TestCase):
+    def test_token_ids_preserve_chunk_order(self):
+        chunk_ids = {"ab": [9, 4], "cd": [7, 2], "e": [5]}
+        seen_chunks = []
+
+        class FakeEncoding:
+            def encode(self, text, allowed_special):
+                assert allowed_special == "all"
+                seen_chunks.append(text)
+                return chunk_ids[text]
+
+        with mock.patch.object(kimi, "CHUNK_CHARS", 2):
+            result = kimi.token_ids(FakeEncoding(), "abcde")
+
+        self.assertEqual(result, [9, 4, 7, 2, 5])
+        self.assertEqual(seen_chunks, ["ab", "cd", "e"])
+
+    def test_count_wrapper_returns_token_id_count(self):
+        class FakeEncoding:
+            def encode(self, text, allowed_special):
+                assert text == "abc"
+                assert allowed_special == "all"
+                return [9, 4, 7]
+
+        self.assertEqual(kimi.count(FakeEncoding(), "abc"), 3)
 
 
 @unittest.skipUnless(
@@ -282,6 +364,18 @@ class TestKimiLocal(unittest.TestCase):
                     ),
                     expected,
                 )
+
+    def test_detail_includes_token_ids(self):
+        for path in EXPECTED_KIMI_LOCAL:
+            with self.subTest(path=path):
+                direct = kimi.load_encoding(path).encode(
+                    KNOWN_STRING, allowed_special="all"
+                )
+                result = counters.count_token_result(
+                    "kimi_local", "x", KNOWN_STRING, tokenizer_file=path
+                )
+                self.assertEqual(result.count, len(result.output["token_ids"]))
+                self.assertEqual(result.output["token_ids"], direct)
 
     def test_kimi_local_end_of_msg_on_k3_line(self):
         # K3/K3.1-Pro config has <|end_of_msg|> at id 163586; it must encode
